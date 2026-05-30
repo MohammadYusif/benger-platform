@@ -266,7 +266,6 @@ def _count_evaluation_judge_calls(
     db: Session,
     project_id: str,
     judge_model_id: str,
-    runs_per_call: int,
     generation_mode: Optional[str],
 ) -> int:
     """Count LLM-judge API calls that would actually fire for
@@ -294,10 +293,13 @@ def _count_evaluation_judge_calls(
                                     well, otherwise the human-side bill
                                     is invisible. Returns generations
                                     AND annotations.
-    - Multiply by `runs` from the judge spec.
+    - Multiply by `runs` from the judge spec (this config's own per-judge
+      run count — NOT the modal-level max-runs-across-the-selection, which
+      would over-count every config that runs fewer times than the busiest
+      one; see issue #132).
     - For mode='missing', subtract subjects whose `task_evaluations`
       row is already scored under the matching field_name pattern
-      `<metric>-<config_id>|<pred_field_normalized>|...`.
+      `<config_id>|<pred_field_normalized>|...`.
 
     Returns the total API-call count across all judge configs that
     target ``judge_model_id``.
@@ -312,10 +314,14 @@ def _count_evaluation_judge_calls(
 
     total = 0
     for cfg in cfgs:
-        runs = cfg["runs"] * max(runs_per_call, 1)
-        # `runs_per_call` is the modal-level "runs across this trigger";
-        # `cfg["runs"]` is per-judge in this config. Multiply because
-        # each judge invocation is its own API call.
+        # `cfg["runs"]` is already this judge's per-judge run count within
+        # this config (resolved in `_load_llm_judge_configs`). The global
+        # `runs_per_call` is the modal-level *maximum* runs across every
+        # judge in the whole selection — applying it here would re-price a
+        # 1-run judge as if it ran `max_runs` times, inflating the estimate
+        # by that factor for every config whose judges run fewer times than
+        # the busiest one (issue #132, bug 1).
+        runs = cfg["runs"]
         for pf in cfg["prediction_fields"]:
             subj_keys = _subjects_for_pred_field(
                 pf, gen_ids_by_field=gen_ids_by_field,
@@ -323,7 +329,7 @@ def _count_evaluation_judge_calls(
             )
             if generation_mode == "missing":
                 done = _already_scored_subjects(
-                    db, project_id, metric_id=cfg["metric"], pred_field=pf
+                    db, project_id, config_id=cfg["config_id"], pred_field=pf
                 )
                 missing = [s for s in subj_keys if s not in done]
                 total += len(missing) * runs
@@ -335,7 +341,9 @@ def _count_evaluation_judge_calls(
 def _load_llm_judge_configs(db: Session, project_id: str, judge_model_id: str) -> List[Dict[str, Any]]:
     """Pull the project's enabled LLM-judge configs that name this
     `judge_model_id` in their judges ensemble. Returns dicts with
-    `metric` (id), `prediction_fields`, and `runs` (for this judge)."""
+    `config_id` (the config's own `id`, used to match stored
+    `task_evaluations.field_name` rows), `metric` (the metric name),
+    `prediction_fields`, and `runs` (for this judge)."""
     from project_models import Project
     proj = db.query(Project).filter(Project.id == project_id).first()
     if not proj:
@@ -370,6 +378,7 @@ def _load_llm_judge_configs(db: Session, project_id: str, judge_model_id: str) -
             continue
         out.append(
             {
+                "config_id": c.get("id") or "",
                 "metric": metric,
                 "prediction_fields": list(c.get("prediction_fields") or []),
                 "runs": runs_for_this_judge,
@@ -433,19 +442,24 @@ def _subjects_for_pred_field(
 
 
 def _already_scored_subjects(
-    db: Session, project_id: str, *, metric_id: str, pred_field: str
+    db: Session, project_id: str, *, config_id: str, pred_field: str
 ) -> set:
     """Return subject keys (`(kind, id)`) already scored for this
-    metric+pred_field combination — i.e. what the worker would skip
+    config+pred_field combination — i.e. what the worker would skip
     under `evaluate_missing_only`.
 
-    field_name in `task_evaluations` follows the convention
-    `<metric>-<config_id>|<pred_field_normalized>|<reference>`.
-    The `<config_id>` suffix is unique per metric instance, so we
-    match on prefix `<metric>-`. Per worker logic, plain field names
-    are recorded with the `human:` prefix in annotation context — so a
-    plain pred_field maps to two field_name patterns, one for each
-    subject kind.
+    field_name in `task_evaluations` is written by the worker as
+    `<config_id>|<pred_field_normalized>|<reference>` (see
+    `services/workers/tasks.py` `field_key = f"{config_id}|..."`). The
+    leading segment is the config's own `id`, NOT the metric name — two
+    configs sharing a metric (e.g. two `llm_judge_custom` instances) have
+    distinct `config_id`s, so matching on the metric would conflate their
+    scored rows and mis-count the missing set (issue #132). We therefore
+    anchor the match on the exact `config_id`.
+
+    Per worker logic, plain field names are recorded with the `human:`
+    prefix in annotation context — so a plain pred_field maps to two
+    field_name patterns, one for each subject kind.
     """
     from models import TaskEvaluation
 
@@ -461,33 +475,38 @@ def _already_scored_subjects(
         # Plain — recorded both as `<pf>` (model side) and `human:<pf>`
         # (annotation side). Run two queries and union.
         model_done = _scored_for(
-            db, project_id, metric_id=metric_id, pred_field_norm=pred_field,
+            db, project_id, config_id=config_id, pred_field_norm=pred_field,
             subject_col=TaskEvaluation.generation_id, kind="generation",
         )
         human_done = _scored_for(
-            db, project_id, metric_id=metric_id,
+            db, project_id, config_id=config_id,
             pred_field_norm=f"human:{pred_field}",
             subject_col=TaskEvaluation.annotation_id, kind="annotation",
         )
         return model_done | human_done
     return _scored_for(
-        db, project_id, metric_id=metric_id, pred_field_norm=norm,
+        db, project_id, config_id=config_id, pred_field_norm=norm,
         subject_col=subject_col,
         kind="annotation" if subject_col is TaskEvaluation.annotation_id else "generation",
     )
 
 
 def _scored_for(
-    db: Session, project_id: str, *, metric_id: str, pred_field_norm: str,
+    db: Session, project_id: str, *, config_id: str, pred_field_norm: str,
     subject_col, kind: str,
 ) -> set:
     from models import TaskEvaluation, EvaluationRun
+    # Escape LIKE wildcards in the config_id and pred_field so a literal
+    # `%`/`_` in either segment can't widen the match. Both segments are
+    # then matched exactly, with only the trailing reference field free.
+    cid = _escape_like(config_id)
+    pfn = _escape_like(pred_field_norm)
     rows = (
         db.query(subject_col)
         .join(EvaluationRun, EvaluationRun.id == TaskEvaluation.evaluation_id)
         .filter(
             EvaluationRun.project_id == project_id,
-            TaskEvaluation.field_name.like(f"{metric_id}-%|{pred_field_norm}|%"),
+            TaskEvaluation.field_name.like(f"{cid}|{pfn}|%", escape="\\"),
             TaskEvaluation.metrics.isnot(None),
             TaskEvaluation.error_message.is_(None),
             subject_col.isnot(None),
@@ -495,6 +514,11 @@ def _scored_for(
         .all()
     )
     return {(kind, r[0]) for r in rows if r[0] is not None}
+
+
+def _escape_like(value: str) -> str:
+    """Escape SQL LIKE metacharacters so a value is matched literally."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _count_cells_to_generate(
@@ -723,11 +747,10 @@ def estimate_cost(
                 db=db,
                 project_id=request.project_id,
                 judge_model_id=model_id,
-                runs_per_call=request.runs_per_call,
                 generation_mode=request.generation_mode,
             )
-            # The judge-call count already factors run_index, so don't
-            # multiply by runs_per_call again below.
+            # The judge-call count already factors each config's own per-judge
+            # run count, so don't multiply by runs_per_call again below.
             runs_already_counted = True
         else:
             cells = _count_cells_to_generate(
